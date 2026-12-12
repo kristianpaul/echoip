@@ -15,7 +15,7 @@ const PORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// does (try parsing, then split the host off if that fails).
 pub fn parse_ip(s: &str) -> Result<IpAddr, String> {
     if let Ok(ip) = IpAddr::from_str(s) {
-        return Ok(ip);
+        return Ok(canonicalize(ip));
     }
     let host = if let Some(end) = s.find(']') {
         // "[::1]:80" style
@@ -35,7 +35,21 @@ pub fn parse_ip(s: &str) -> Result<IpAddr, String> {
     } else {
         return Err(format!("could not parse IP: {s}"));
     };
-    IpAddr::from_str(host).map_err(|_| format!("could not parse IP: {s}"))
+    IpAddr::from_str(host)
+        .map(canonicalize)
+        .map_err(|_| format!("could not parse IP: {s}"))
+}
+
+/// Collapse IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`, as produced by
+/// dual-stack listeners) to plain IPv4, the way Go's `net.IP.String()`
+/// never prints the mapped form.
+fn canonicalize(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(v6) = ip {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return IpAddr::V4(v4);
+        }
+    }
+    ip
 }
 
 /// The first (left-most) entry of an X-Forwarded-For value.
@@ -217,6 +231,14 @@ mod tests {
     fn first_forwarded_entries() {
         assert_eq!(first_forwarded("1.2.3.4, 5.6.7.8"), "1.2.3.4");
         assert_eq!(first_forwarded("9.9.9.9"), "9.9.9.9");
+    }
+
+    #[test]
+    fn v4_mapped_normalized() {
+        assert_eq!(
+            parse_ip("::ffff:1.2.3.4").unwrap(),
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))
+        );
     }
 
     #[test]

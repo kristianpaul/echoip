@@ -658,6 +658,18 @@ impl Data for TemplateData<'_> {
     }
 }
 
+/// Bind the listening socket, normalizing Go-style listen addresses:
+/// `":8080"` (and a bare `"8080"`) mean the dual-stack wildcard, which Go's
+/// `net.Listen` accepts but Rust's `TcpListener::bind` does not.
+fn bind_listen(addr: &str) -> std::io::Result<TcpListener> {
+    let normalized = if addr.starts_with(':') || addr.parse::<u16>().is_ok() {
+        format!("[::]:{}", addr.trim_start_matches(':'))
+    } else {
+        addr.to_string()
+    };
+    TcpListener::bind(&normalized)
+}
+
 /// Serve one connection: parse the request, dispatch, write the response.
 fn handle_conn(mut stream: TcpStream, server: &Server) {
     let peer = stream.peer_addr().unwrap_or_else(|_| {
@@ -706,8 +718,7 @@ fn handle_conn(mut stream: TcpStream, server: &Server) {
 /// Run the server on `addr` (Go `Server.ListenAndServe`).
 pub fn serve(addr: &str, server: Server) -> Result<(), String> {
     let server = Arc::new(server);
-    let listener =
-        TcpListener::bind(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    let listener = bind_listen(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     eprintln!("echoip: listening on {addr}");
     for stream in listener.incoming() {
         match stream {
@@ -719,4 +730,25 @@ pub fn serve(addr: &str, server: Server) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::bind_listen;
+
+    #[test]
+    fn go_style_listen_addresses_bind() {
+        // ":8080" and bare ports must bind like Go's net.Listen wildcard.
+        let l1 = bind_listen(":18088").unwrap();
+        assert_eq!(l1.local_addr().unwrap().port(), 18088);
+        drop(l1);
+        let l2 = bind_listen("18089").unwrap();
+        assert_eq!(l2.local_addr().unwrap().port(), 18089);
+    }
+
+    #[test]
+    fn explicit_addresses_pass_through() {
+        let l = bind_listen("127.0.0.1:18091").unwrap();
+        assert_eq!(l.local_addr().unwrap().to_string(), "127.0.0.1:18091");
+    }
 }

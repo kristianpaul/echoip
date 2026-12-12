@@ -104,6 +104,13 @@ This package can be installed with:
 For more information on building a Go project, see the [official Go
 documentation](https://golang.org/doc/code.html).
 
+## Rust port
+
+A faithful, **std-only** port (zero external crates) lives in
+[rust/](rust/README.md). Same endpoints and CLI flags, ~600 KB static binary,
+no TLS/HTTP/2 (deploy behind a terminating proxy). See
+[rust/README.md](rust/README.md) for details and known divergences.
+
 ## Docker image
 
 A Docker image is available on [Docker

@@ -3,8 +3,9 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::cache::Cache;
 use crate::geo::Geo;
@@ -16,9 +17,28 @@ use crate::ua;
 const JSON_MEDIA: &str = "application/json";
 const TEXT_MEDIA: &str = "text/plain";
 
+/// Request-size caps (DoS guards). The only body the server ever reads is
+/// the `/debug/cache/resize` number, so 64 KiB of body headroom is ample;
+/// header lines are capped like nginx's default `large_client_header_buffers`
+/// line size.
+const MAX_HEADER_LINE: usize = 16 * 1024;
+const MAX_HEADERS: usize = 100;
+const MAX_BODY: usize = 64 * 1024;
+
+/// Hard cap on concurrent connections (thread-per-connection model). Beyond
+/// this, new connections are refused with 503 — a slow/idle connection
+/// flood can no longer grow the process without bound.
+const MAX_CONNECTIONS: usize = 256;
+
+/// Idle connections must produce a full request within this window
+/// (slow-loris guard); parsing then completes promptly.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Request {
     method: String,
-    path: String,
+    /// The request-target path exactly as sent. Route matching happens on
+    /// this (like Go's router): encoded separators are not decoded away.
+    raw_path: String,
     query: Vec<(String, String)>,
     /// Lower-cased header names with their values.
     headers: Vec<(String, String)>,
@@ -52,13 +72,39 @@ struct AppError {
 
 impl AppError {
     fn bad_request(msg: String) -> Self {
-        AppError { status: 400, message: msg, as_json: false }
+        AppError {
+            status: 400,
+            message: msg,
+            as_json: false,
+        }
     }
     fn internal(msg: String) -> Self {
-        AppError { status: 500, message: msg, as_json: false }
+        AppError {
+            status: 500,
+            message: msg,
+            as_json: false,
+        }
     }
     fn not_found() -> Self {
-        AppError { status: 404, message: String::new(), as_json: false }
+        AppError {
+            status: 404,
+            message: String::new(),
+            as_json: false,
+        }
+    }
+    fn payload_too_large() -> Self {
+        AppError {
+            status: 413,
+            message: "request body too large".into(),
+            as_json: false,
+        }
+    }
+    fn header_too_large() -> Self {
+        AppError {
+            status: 431,
+            message: "request header too large".into(),
+            as_json: false,
+        }
     }
     /// Go's `AsJSON`: the consuming spelling is intentional.
     #[allow(clippy::wrong_self_convention)]
@@ -86,10 +132,20 @@ pub struct Server {
 }
 
 /// Read and parse one HTTP request (request line, headers, body).
-fn parse_request(reader: &mut BufReader<&mut TcpStream>, peer: std::net::SocketAddr) -> Result<Request, AppError> {
+fn parse_request(
+    reader: &mut BufReader<&mut TcpStream>,
+    peer: std::net::SocketAddr,
+) -> Result<Request, AppError> {
     let mut line = String::new();
-    if reader.read_line(&mut line).map_err(|e| AppError::internal(format!("read: {e}")))? == 0 {
+    if reader
+        .read_line(&mut line)
+        .map_err(|e| AppError::internal(format!("read: {e}")))?
+        == 0
+    {
         return Err(AppError::internal("connection closed".into()));
+    }
+    if line.len() > MAX_HEADER_LINE {
+        return Err(AppError::header_too_large());
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -106,10 +162,19 @@ fn parse_request(reader: &mut BufReader<&mut TcpStream>, peer: std::net::SocketA
 
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
+        if headers.len() >= MAX_HEADERS {
+            return Err(AppError::header_too_large());
+        }
         let mut hline = String::new();
-        if reader.read_line(&mut hline).map_err(|e| AppError::internal(format!("read: {e}")))? == 0
+        if reader
+            .read_line(&mut hline)
+            .map_err(|e| AppError::internal(format!("read: {e}")))?
+            == 0
         {
             return Err(AppError::internal("connection closed".into()));
+        }
+        if hline.len() > MAX_HEADER_LINE {
+            return Err(AppError::header_too_large());
         }
         let hline = hline.trim_end();
         if hline.is_empty() {
@@ -125,6 +190,9 @@ fn parse_request(reader: &mut BufReader<&mut TcpStream>, peer: std::net::SocketA
         .find(|(k, _)| *k == "content-length")
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
+    if content_length > MAX_BODY {
+        return Err(AppError::payload_too_large());
+    }
     let mut body = Vec::with_capacity(content_length);
     if content_length > 0 {
         // Read exactly content_length bytes.
@@ -143,7 +211,7 @@ fn parse_request(reader: &mut BufReader<&mut TcpStream>, peer: std::net::SocketA
 
     Ok(Request {
         method: method.to_string(),
-        path: percent_decode(path_raw),
+        raw_path: path_raw.to_string(),
         query: parse_query(query_raw.unwrap_or("")),
         host: headers
             .iter()
@@ -291,8 +359,9 @@ fn http_date_now() -> String {
     let mon = if moy < 10 { moy + 3 } else { moy - 9 };
     let y = if mon <= 2 { y + 1 } else { y };
     let weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(days % 7) as usize];
-    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(mon - 1) as usize];
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(mon - 1) as usize];
     format!("{weekday}, {d:02} {month} {y} {h:02}:{m:02}:{s:02} GMT")
 }
 
@@ -390,60 +459,60 @@ impl Server {
         // Route table, in the same order as the Go router (first match wins).
 
         // Health
-        if r.method == "GET" && r.path == "/health" {
+        if r.method == "GET" && r.raw_path == "/health" {
             out.header("Content-Type", JSON_MEDIA);
             out.body(r#"{"status":"OK"}"#);
             return None;
         }
         // HEAD /
-        if r.method == "HEAD" && r.path == "/" {
+        if r.method == "HEAD" && r.raw_path == "/" {
             out.status = 204;
             return None;
         }
         // JSON
         let accept_json = r.header("accept") == Some(JSON_MEDIA);
-        if r.method == "GET" && r.path == "/" && accept_json {
+        if r.method == "GET" && r.raw_path == "/" && accept_json {
             return self.json_handler(r, out);
         }
-        if r.method == "GET" && r.path == "/json" {
+        if r.method == "GET" && r.raw_path == "/json" {
             return self.json_handler(r, out);
         }
         // CLI
         let ua_raw = r.header("user-agent").unwrap_or("");
-        if r.method == "GET" && r.path == "/" && ua::is_cli(ua_raw) {
+        if r.method == "GET" && r.raw_path == "/" && ua::is_cli(ua_raw) {
             return self.cli_handler(r, out);
         }
-        if r.method == "GET" && r.path == "/" && r.header("accept") == Some(TEXT_MEDIA) {
+        if r.method == "GET" && r.raw_path == "/" && r.header("accept") == Some(TEXT_MEDIA) {
             return self.cli_handler(r, out);
         }
-        if r.method == "GET" && r.path == "/ip" {
+        if r.method == "GET" && r.raw_path == "/ip" {
             return self.cli_handler(r, out);
         }
         // Geo endpoints (only when country or city data is loaded)
         if !self.geo.is_empty() {
-            if r.method == "GET" && r.path == "/country" {
+            if r.method == "GET" && r.raw_path == "/country" {
                 return self.field_text(r, out, |resp| resp.country.clone());
             }
-            if r.method == "GET" && r.path == "/country-iso" {
+            if r.method == "GET" && r.raw_path == "/country-iso" {
                 return self.field_text(r, out, |resp| resp.country_iso.clone());
             }
-            if r.method == "GET" && r.path == "/city" {
+            if r.method == "GET" && r.raw_path == "/city" {
                 return self.field_text(r, out, |resp| resp.city.clone());
             }
-            if r.method == "GET" && r.path == "/coordinates" {
+            if r.method == "GET" && r.raw_path == "/coordinates" {
                 return self.field_text(r, out, |resp| {
                     format!("{:.6},{:.6}", resp.latitude, resp.longitude)
                 });
             }
-            if r.method == "GET" && r.path == "/asn" {
+            if r.method == "GET" && r.raw_path == "/asn" {
                 return self.field_text(r, out, |resp| resp.asn.clone());
             }
-            if r.method == "GET" && r.path == "/asn-org" {
+            if r.method == "GET" && r.raw_path == "/asn-org" {
                 return self.field_text(r, out, |resp| resp.asn_org.clone());
             }
         }
         // Browser
-        if r.method == "GET" && r.path == "/" {
+        if r.method == "GET" && r.raw_path == "/" {
             if self.templates.is_some() {
                 return self.default_handler(r, out);
             }
@@ -451,15 +520,15 @@ impl Server {
             return self.cli_handler(r, out);
         }
         // Port testing
-        if self.port_lookup && r.method == "GET" && r.path.starts_with("/port/") {
+        if self.port_lookup && r.method == "GET" && r.raw_path.starts_with("/port/") {
             return self.port_handler(r, out);
         }
         // Profiling / debug
         if self.profile {
-            if r.method == "POST" && r.path == "/debug/cache/resize" {
+            if r.method == "POST" && r.raw_path == "/debug/cache/resize" {
                 return self.cache_resize(r, out);
             }
-            if r.method == "GET" && r.path == "/debug/cache/" {
+            if r.method == "GET" && r.raw_path == "/debug/cache/" {
                 return self.cache_stats(out);
             }
         }
@@ -542,20 +611,29 @@ impl Server {
     }
 
     fn port_handler(&self, req: &Request, out: &mut Out) -> Option<AppError> {
-        // Last path element is the port (Go: filepath.Base(r.URL.Path)).
-        let last = req.path.rsplit('/').next().unwrap_or("");
+        // Last path element is the port, taken from the raw (undecoded)
+        // path so encoded separators cannot alter the route.
+        let last = req.raw_path.rsplit('/').next().unwrap_or("");
         let port: u64 = match last.parse() {
             Ok(p) if (1..=65535).contains(&p) => p,
             _ => {
-                return Some(
-                    AppError::bad_request(format!("invalid port: {last}")).as_json(),
-                );
+                return Some(AppError::bad_request(format!("invalid port: {last}")).as_json());
             }
         };
         let ip = match crate::ip::ip_from_request(&self.ip_headers, req, false) {
             Ok(ip) => ip,
             Err(e) => return Some(AppError::bad_request(e).as_json()),
         };
+        // SSRF guard: the probe target may be attacker-influenced (trusted
+        // headers / proxy chain), so only public addresses may be probed.
+        if !crate::ip::is_global(ip) {
+            return Some(
+                AppError::bad_request(
+                    "port probing is only available for public IP addresses".into(),
+                )
+                .as_json(),
+            );
+        }
         let status = crate::ip::probe_port(ip, port as u16);
         out.header("Content-Type", JSON_MEDIA);
         out.body(json::port_json(
@@ -576,9 +654,7 @@ impl Server {
             Some(c) => c,
             None => {
                 let body = std::str::from_utf8(&req.body).unwrap_or("");
-                let e = format!(
-                    "strconv.Atoi: parsing \"{body}\": invalid syntax"
-                );
+                let e = format!("strconv.Atoi: parsing \"{body}\": invalid syntax");
                 return Some(AppError::bad_request(e).as_json());
             }
         };
@@ -586,7 +662,9 @@ impl Server {
             return Some(AppError::bad_request(e).as_json());
         }
         out.header("Content-Type", JSON_MEDIA);
-        out.body(json::message_json(&format!("Changed cache capacity to {capacity}.")));
+        out.body(json::message_json(&format!(
+            "Changed cache capacity to {capacity}."
+        )));
         None
     }
 
@@ -672,6 +750,8 @@ fn bind_listen(addr: &str) -> std::io::Result<TcpListener> {
 
 /// Serve one connection: parse the request, dispatch, write the response.
 fn handle_conn(mut stream: TcpStream, server: &Server) {
+    // Idle connections must submit a full request within IDLE_TIMEOUT.
+    stream.set_read_timeout(Some(IDLE_TIMEOUT)).ok();
     let peer = stream.peer_addr().unwrap_or_else(|_| {
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
     });
@@ -707,7 +787,11 @@ fn handle_conn(mut stream: TcpStream, server: &Server) {
             out.body.clear();
         }
         out.status = status;
-        if out.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("content-type")) {
+        if out
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
+        {
             out.header("Content-Type", ct);
         }
         out.body(&body);
@@ -718,13 +802,39 @@ fn handle_conn(mut stream: TcpStream, server: &Server) {
 /// Run the server on `addr` (Go `Server.ListenAndServe`).
 pub fn serve(addr: &str, server: Server) -> Result<(), String> {
     let server = Arc::new(server);
+    let active = Arc::new(AtomicUsize::new(0));
     let listener = bind_listen(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     eprintln!("echoip: listening on {addr}");
+    use std::io::Write as _;
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                // Bounded worker pool: refuse (503) instead of spawning
+                // unboundedly many threads under a connection flood.
+                if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    // Best-effort drain of the client's request so the close
+                    // is graceful; otherwise unread bytes in the socket
+                    // buffer make the kernel send RST and the 503 never
+                    // arrives. Bounded so a flood cannot stall the accept
+                    // loop.
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .ok();
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    let mut sink = [0u8; 4096];
+                    let _ = reader.by_ref().take(MAX_HEADER_LINE as u64).read(&mut sink);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 let server = Arc::clone(&server);
-                std::thread::spawn(move || handle_conn(stream, &server));
+                let active = Arc::clone(&active);
+                std::thread::spawn(move || {
+                    handle_conn(stream, &server);
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
             }
             Err(e) => eprintln!("echoip: accept: {e}"),
         }

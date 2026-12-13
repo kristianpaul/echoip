@@ -11,6 +11,33 @@ use crate::httpd::Request;
 /// Timeout for port probes (Go: `net.DialTimeout(..., 2*time.Second)`).
 const PORT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// True when `ip` is a normal globally-routable address.
+///
+/// Everything else — loopback, private (RFC 1918 / ULA), link-local
+/// (including the `169.254.169.254` cloud metadata address), carrier-grade
+/// NAT, multicast, and reserved ranges — is rejected so that an attacker
+/// who controls the reported IP (via trusted headers or `?ip=`) cannot use
+/// `/port/<n>` as an internal network scanner.
+pub fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_unspecified()
+                && v4.octets()[0] != 0 // 0.0.0.0/8
+                && v4.octets()[0] < 224 // 224.0.0.0/3 and above: multicast/reserved
+        }
+        IpAddr::V6(v6) => {
+            // Only the global-unicast range 2000::/3 (top 3 bits `001`) is
+            // accepted. This automatically rejects loopback, unspecified,
+            // link-local fe80::/10, ULA fc00::/7, and multicast ff00::/8.
+            (v6.segments()[0] >> 12) == 2
+        }
+    }
+}
+
 /// Parse `s` as an IP, tolerating a `host:port` suffix the way the Go code
 /// does (try parsing, then split the host off if that fails).
 pub fn parse_ip(s: &str) -> Result<IpAddr, String> {
@@ -52,9 +79,11 @@ fn canonicalize(ip: IpAddr) -> IpAddr {
     ip
 }
 
-/// The first (left-most) entry of an X-Forwarded-For value.
-fn first_forwarded(v: &str) -> &str {
-    v.split(',').next().unwrap_or(v)
+/// The entry the trusted proxy appended to X-Forwarded-For: the
+/// *right-most* one. (The left-most entry is whatever the client sent and
+/// must not be trusted; each hop in front of us appends to the end.)
+fn last_forwarded(v: &str) -> &str {
+    v.rsplit(',').next().unwrap_or(v).trim()
 }
 
 /// Detect the IP address for this transaction, mirroring Go's
@@ -79,7 +108,7 @@ pub fn ip_from_request(
             let v = req.header(h).unwrap_or("");
             // Go compares the canonical header name for X-Forwarded-For.
             let v = if h.eq_ignore_ascii_case("X-Forwarded-For") {
-                first_forwarded(v)
+                last_forwarded(v)
             } else {
                 v
             };
@@ -127,7 +156,6 @@ pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
     crate::ptr::reverse_lookup(ip)
 }
 
-
 /// Port reachability status (Go: `http.PortStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortStatus {
@@ -164,9 +192,7 @@ pub fn probe_port(ip: IpAddr, port: u16) -> PortStatus {
                     // Linux: ENETUNREACH is 100 on all arches; EHOSTUNREACH is
                     // 113 on x86_64 and 111 on aarch64/arm.
                     match e.raw_os_error() {
-                        Some(100) | Some(111) | Some(113) => {
-                            PortStatus::Unreachable
-                        }
+                        Some(100) | Some(111) | Some(113) => PortStatus::Unreachable,
                         _ => PortStatus::Unknown,
                     }
                 }
@@ -228,9 +254,13 @@ mod tests {
     }
 
     #[test]
-    fn first_forwarded_entries() {
-        assert_eq!(first_forwarded("1.2.3.4, 5.6.7.8"), "1.2.3.4");
-        assert_eq!(first_forwarded("9.9.9.9"), "9.9.9.9");
+    fn last_forwarded_entries() {
+        // The trusted proxy appends to the end of the chain, so the
+        // rightmost entry is the one it set; the leftmost is client
+        // controlled and must not be trusted.
+        assert_eq!(last_forwarded("1.2.3.4, 5.6.7.8"), "5.6.7.8");
+        assert_eq!(last_forwarded("9.9.9.9"), "9.9.9.9");
+        assert_eq!(last_forwarded("a, b,  c "), "c");
     }
 
     #[test]

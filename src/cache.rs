@@ -1,8 +1,8 @@
 //! Response cache: an LRU keyed by IP, mirroring the Go `http.Cache`.
 //!
-//! The Go version keys entries with FNV-1a over the IP bytes and stores a
-//! `Response` (without the per-request User-Agent) in an LRU list. Capacity
-//! 0 means caching is disabled.
+//! Entries are keyed by the full 16-byte form of the IP (v4 zero-extended),
+//! so two distinct addresses can never collide, unlike the FNV-1a 64-bit
+//! hash the Go version used (L4). Capacity 0 means caching is disabled.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use crate::model::Response;
 
-/// FNV-1a 64-bit (Go: `hash/fnv` New64a).
-/// 16-byte form of an IP (v4 zero-extended), for the cache key.
+/// 16-byte form of an IP (v4 zero-extended) — the exact cache key, so a
+/// hash collision can never map two addresses to one entry (L4).
 fn ip_bytes(ip: IpAddr) -> [u8; 16] {
     match ip {
         IpAddr::V4(v4) => {
@@ -23,21 +23,12 @@ fn ip_bytes(ip: IpAddr) -> [u8; 16] {
     }
 }
 
-fn key(ip: IpAddr) -> u64 {
-    let mut h: u64 = 0xcbcf_3c5b_15b6_43cf;
-    for b in ip_bytes(ip) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 #[derive(Default)]
 struct Inner {
     capacity: i64,
     evictions: u64,
-    entries: HashMap<u64, Response>,
-    order: VecDeque<u64>, // front = least recently used
+    entries: HashMap<[u8; 16], Response>,
+    order: VecDeque<[u8; 16]>, // front = least recently used
 }
 
 pub struct Cache {
@@ -60,7 +51,7 @@ impl Cache {
         if inner.capacity == 0 {
             return;
         }
-        let k = key(ip);
+        let k = ip_bytes(ip);
         let min_evictions = (inner.entries.len() as i64) - inner.capacity + 1;
         if min_evictions > 0 {
             let mut evicted = 0;
@@ -77,7 +68,7 @@ impl Cache {
         }
         if inner.entries.remove(&k).is_some() {
             // Refresh: drop the old position, re-insert at the back.
-            inner.order.retain(|&o| o != k);
+            inner.order.retain(|o| *o != k);
         }
         inner.entries.insert(k, resp);
         inner.order.push_back(k);
@@ -85,7 +76,7 @@ impl Cache {
 
     pub fn get(&self, ip: IpAddr) -> Option<Response> {
         let inner = self.inner.lock().unwrap();
-        inner.entries.get(&key(ip)).cloned()
+        inner.entries.get(&ip_bytes(ip)).cloned()
     }
 
     pub fn resize(&self, capacity: i64) -> Result<(), String> {

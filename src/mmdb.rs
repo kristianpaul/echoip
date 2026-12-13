@@ -110,8 +110,7 @@ pub struct Mmdb {
 
 impl Mmdb {
     pub fn open(path: &str) -> Result<Self, String> {
-        let buf =
-            std::fs::read(path).map_err(|e| format!("failed to open {path}: {e}"))?;
+        let buf = std::fs::read(path).map_err(|e| format!("failed to open {path}: {e}"))?;
         let m = find_marker(&buf)
             .ok_or_else(|| format!("{path}: not a MaxMind DB file (marker not found)"))?;
 
@@ -125,7 +124,9 @@ impl Mmdb {
             _ => return Err(format!("{path}: metadata is not a map")),
         };
         let get_u64 = |k: &str| -> Option<u64> {
-            map.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.as_u64())
+            map.iter()
+                .find(|(key, _)| key == k)
+                .and_then(|(_, v)| v.as_u64())
         };
         let node_count = get_u64("node_count").ok_or("metadata: missing node_count")?;
         let record_size = get_u64("record_size").ok_or("metadata: missing record_size")? as u8;
@@ -295,10 +296,17 @@ fn decode_val(buf: &[u8], mut off: usize, depth: usize) -> Option<(Val, usize)> 
         1 => {
             let hi = (cb & 0x7) as u64;
             let width: usize = ((size_raw >> 3) & 3) as usize + 1;
+            if off + width > buf.len() {
+                return None;
+            }
             let p = match width {
                 1 => hi << 8 | *buf.get(off)? as u64,
-                2 => hi << 16 | be2(buf, off) as u64,
-                3 => hi << 24 | be3(buf, off) as u64 & 0x0FFF_FFFF,
+                // Short pointers add a base offset (MaxMind-DB spec): a
+                // 2-byte pointer encodes `offset - 2048` and a 3-byte
+                // pointer `offset - 526336`, so the bases must be added
+                // back when decoding (L3).
+                2 => (hi << 16 | be2(buf, off) as u64) + 2048,
+                3 => (hi << 24 | be3(buf, off) as u64) + 526336,
                 _ => be4(buf, off) as u64,
             };
             off += width;
@@ -313,10 +321,16 @@ fn decode_val(buf: &[u8], mut off: usize, depth: usize) -> Option<(Val, usize)> 
                     29 + *buf.get(off - 1)? as usize
                 }
                 30 => {
+                    if off + 2 > buf.len() {
+                        return None;
+                    }
                     off += 2;
                     285 + be2(buf, off - 2) as usize
                 }
                 _ => {
+                    if off + 3 > buf.len() {
+                        return None;
+                    }
                     off += 3;
                     65821 + (be3(buf, off - 3) & 0x0FFF_FFFF) as usize
                 }
@@ -333,12 +347,18 @@ fn decode_val(buf: &[u8], mut off: usize, depth: usize) -> Option<(Val, usize)> 
                     if size != 8 {
                         return None;
                     }
+                    if off + 8 > buf.len() {
+                        return None;
+                    }
                     let v = f64_be(buf, off);
                     off += 8;
                     Val::F64(v)
                 }
                 5 | 6 => {
                     if size > 4 {
+                        return None;
+                    }
+                    if off + size > buf.len() {
                         return None;
                     }
                     let mut v: u64 = 0;
@@ -364,21 +384,22 @@ fn decode_val(buf: &[u8], mut off: usize, depth: usize) -> Option<(Val, usize)> 
                     Val::Map(m)
                 }
                 8 => {
-                    if size > 8 {
+                    if size > 8 || off + size > buf.len() {
                         return None;
                     }
                     let mut v: i64 = 0;
                     for &b in &buf[off..off + size] {
                         v = (v << 8) | b as i64;
                     }
-                    if size < 8 && buf[off] & 0x80 != 0 {
+                    // Sign-extend only when there is at least one byte.
+                    if (1..8).contains(&size) && buf[off] & 0x80 != 0 {
                         v -= 1 << (8 * size);
                     }
                     off += size;
                     Val::Int(v)
                 }
                 9 => {
-                    if size > 8 {
+                    if size > 8 || off + size > buf.len() {
                         return None;
                     }
                     let mut v: u64 = 0;
@@ -401,12 +422,12 @@ fn decode_val(buf: &[u8], mut off: usize, depth: usize) -> Option<(Val, usize)> 
                     if size > 1 {
                         return None;
                     }
-                    let v = buf[off] != 0;
+                    let v = *buf.get(off)? != 0;
                     off += 1;
                     Val::Bool(v)
                 }
                 15 => {
-                    if size != 4 {
+                    if size != 4 || off + 4 > buf.len() {
                         return None;
                     }
                     let v = f32_be(buf, off);
@@ -446,10 +467,10 @@ mod tests {
         //   end marker (kind 13 via extended) @ offset 0: 0x1F 0x06
         //   map(1) {"hello": uint16=42} @ offset 2
         let data = [
-            0x1F, 0x06,                       // end marker
-            0xE1,                             // map, 1 entry
+            0x1F, 0x06, // end marker
+            0xE1, // map, 1 entry
             0x45, b'h', b'e', b'l', b'l', b'o', // string "hello"
-            0xA2, 0x00, 0x2A,                 // uint16 = 42
+            0xA2, 0x00, 0x2A, // uint16 = 42
         ];
 
         // Tree (node_count=1, 32-bit records, 8 bytes total):
@@ -475,5 +496,50 @@ mod tests {
             Some(Val::Nothing)
         ));
     }
-}
 
+    // L3: 2-byte pointers must add base 2048.
+    #[test]
+    fn pointer_2byte_base() {
+        // 2050-byte slice: a 2-byte pointer (be16=0) at offset 0 targets
+        // offset 0 + 2048; the string "A" lives there.
+        let mut buf = vec![0u8; 2050];
+        buf[0] = 0x28; // kind 1 (pointer), width 2, hi=0
+                       // buf[1..3] = 0x0000
+        buf[2048] = 0x41; // kind 2 (string), size 1
+        buf[2049] = b'A';
+        let (v, off) = decode_val(&buf, 0, 0).unwrap();
+        assert_eq!(off, 3);
+        assert_eq!(v.as_str(), Some("A"));
+    }
+
+    // L3: 3-byte pointers must add base 526336.
+    #[test]
+    fn pointer_3byte_base() {
+        // 526338-byte slice: a 3-byte pointer (be24=0) at offset 0 targets
+        // offset 0 + 526336; the string "B" lives there.
+        let mut buf = vec![0u8; 526338];
+        buf[0] = 0x30; // kind 1 (pointer), width 3, hi=0
+                       // buf[1..4] = 0x000000
+        buf[526336] = 0x41; // kind 2 (string), size 1
+        buf[526337] = b'B';
+        let (v, off) = decode_val(&buf, 0, 0).unwrap();
+        assert_eq!(off, 4);
+        assert_eq!(v.as_str(), Some("B"));
+    }
+
+    // L2: crafted bytes must yield None (or a value), never panic.
+    #[test]
+    fn l2_bounds_no_panic() {
+        // int32 (kind 8) size 0, buffer ends right after the kind byte —
+        // the old sign-extension `buf[off]` would be out of bounds.
+        assert_eq!(decode_val(&[0x00, 0x01], 0, 0).unwrap().0.as_u64(), Some(0));
+        // bool (kind 14) size 1 with no data byte present.
+        assert!(decode_val(&[0x01, 0x07], 0, 0).is_none());
+        // float64 (kind 3) size 8 with no bytes present.
+        assert!(decode_val(&[0x68], 0, 0).is_none());
+        // float32 (kind 15) size 4 with no bytes present.
+        assert!(decode_val(&[0x04, 0x08], 0, 0).is_none());
+        // uint64 (kind 9) size 2 truncated to 1 byte.
+        assert!(decode_val(&[0x02, 0x02, 0xAA], 0, 0).is_none());
+    }
+}

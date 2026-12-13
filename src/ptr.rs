@@ -2,11 +2,33 @@
 //! exposes no PTR lookup API.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+/// Cap on concurrent in-flight PTR lookups. A `?ip=` flood must not be able
+/// to hold unbounded worker threads each blocked on a 1.2 s DNS timeout;
+/// beyond this many concurrent lookups, new ones are skipped (hostname left
+/// empty) rather than queued. (M5)
+const MAX_CONCURRENT_PTR: usize = 8;
+static PTR_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct PtrGuard;
+impl Drop for PtrGuard {
+    fn drop(&mut self) {
+        PTR_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Resolve the PTR record for `ip`, returning the first hostname (no
 /// trailing dot), or `None` when the lookup fails or there is no record.
 pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
+    // Admission control on concurrent DNS queries (M5).
+    if PTR_INFLIGHT.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_PTR {
+        PTR_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    let _guard = PtrGuard;
+
     let name = reverse_name(ip);
     for server in resolv_conf_servers() {
         match ptr_query(server, &name) {
@@ -92,8 +114,10 @@ fn ptr_query(server: SocketAddr, name: &str) -> Result<Option<String>, String> {
     w += 2;
 
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(Duration::from_millis(1200))).ok();
-    sock.send_to(&packet[..w], server).map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_millis(1200)))
+        .ok();
+    sock.send_to(&packet[..w], server)
+        .map_err(|e| e.to_string())?;
 
     let mut buf = [0u8; 4096];
     let (n, from) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
@@ -138,12 +162,9 @@ fn ptr_query(server: SocketAddr, name: &str) -> Result<Option<String>, String> {
             break;
         }
         let rtype = u16::from_be_bytes([r[after_name], r[after_name + 1]]);
-        let rdlen =
-            u16::from_be_bytes([r[after_name + 8], r[after_name + 9]]) as usize;
+        let rdlen = u16::from_be_bytes([r[after_name + 8], r[after_name + 9]]) as usize;
         let value_off = after_name + 10;
-        if (rtype == 12 || rtype == 1)
-            && value_off + rdlen <= r.len()
-        {
+        if (rtype == 12 || rtype == 1) && value_off + rdlen <= r.len() {
             if let Ok((_, host)) = read_domain(r, value_off) {
                 if !host.is_empty() {
                     return Ok(Some(host));
@@ -163,6 +184,11 @@ fn ptr_query(server: SocketAddr, name: &str) -> Result<Option<String>, String> {
 fn read_domain(r: &[u8], mut off: usize) -> Result<(usize, String), String> {
     let mut parts: Vec<String> = Vec::new();
     let mut end: Option<usize> = None;
+    // Pointer-follow budget (M6): RFC 1035 requires compression pointers to
+    // point *backward* in the message; we enforce that and additionally cap
+    // the hop count so a pointer cycle from a hostile nameserver cannot spin
+    // a worker thread forever.
+    let mut pointer_hops = 0;
     loop {
         let len = *r.get(off).ok_or("truncated name")? as usize;
         if len == 0 {
@@ -170,11 +196,14 @@ fn read_domain(r: &[u8], mut off: usize) -> Result<(usize, String), String> {
             break;
         }
         if len & 0xC0 == 0xC0 {
-            let next = *r
-                .get(off + 1)
-                .ok_or("bad compression pointer")? as usize;
+            let next = *r.get(off + 1).ok_or("bad compression pointer")? as usize;
             end.get_or_insert(off + 2);
-            off = (len & 0x3F) * 256 + next;
+            let target = (len & 0x3F) * 256 + next;
+            if target >= off || pointer_hops >= 16 {
+                return Err("malformed name compression".into());
+            }
+            pointer_hops += 1;
+            off = target;
             continue;
         }
         if len & 0xC0 != 0 {
@@ -224,9 +253,28 @@ mod tests {
 
     #[test]
     fn read_domain_compressed() {
-        // [0]: "x"  [2]: pointer -> 4  [4]: "a"  [6]: "example"  [14]: root
-        let r = [1, b'x', 0xC0, 0x04, 1, b'a', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0];
-        assert_eq!(read_domain(&r, 0).unwrap(), (4, "x.a.example".to_string()));
+        // "a.example." at offset 0 (11 bytes); the name being decoded starts
+        // at offset 11: label "x" + a pointer back to offset 0.
+        let r = [
+            1, b'a', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 1, b'x', 0xC0, 0x00,
+        ];
+        // Continuation offset is just past the pointer bytes (15).
+        assert_eq!(
+            read_domain(&r, 11).unwrap(),
+            (15, "x.a.example".to_string())
+        );
+    }
+
+    #[test]
+    fn read_domain_rejects_pointer_cycle() {
+        // A pointer that points forward (or at itself) is not a valid RFC
+        // 1035 name — must error instead of looping.
+        let forward = [
+            1, b'x', 0xC0, 0x04, 1, b'a', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0,
+        ];
+        assert!(read_domain(&forward, 0).is_err());
+        let selfref = [0xC0, 0x00, 0]; // pointer to itself
+        assert!(read_domain(&selfref, 0).is_err());
     }
 }
 
